@@ -12,10 +12,21 @@ from .exceptions import RequestAliasRedirect
 from .exceptions import RequestPath
 from .rules import Rule
 from .rules import RulePart
+from .rules import Weighting
+
+_PartKey: t.TypeAlias = tuple[int, Weighting]
+_MatchKey: t.TypeAlias = tuple[tuple[_PartKey, ...], int]
+
+_EMPTY_WEIGHT = Weighting(0, [], 0, [])
+_STATIC_PART: _PartKey = (0, _EMPTY_WEIGHT)
+_DIRECT_MATCH: _PartKey = (2, _EMPTY_WEIGHT)
+_MISSING_SLASH: _PartKey = (3, _EMPTY_WEIGHT)
+_EXTRA_SLASH: _PartKey = (4, _EMPTY_WEIGHT)
 
 
 class SlashRequired(Exception):
-    pass
+    def __init__(self, key: _MatchKey) -> None:
+        self.key = key
 
 
 @dataclass
@@ -35,6 +46,7 @@ class StateMachineMatcher:
     def __init__(self, merge_slashes: bool) -> None:
         self._root = State()
         self.merge_slashes = merge_slashes
+        self._rule_keys: dict[int, tuple[tuple[_PartKey, ...], int]] = {}
 
     def add(self, rule: Rule) -> None:
         state = self._root
@@ -56,6 +68,10 @@ class StateMachineMatcher:
             if rule.is_duplicate(existing):
                 raise DuplicateRuleError(existing, rule)
 
+        part_keys = tuple(
+            _STATIC_PART if part.static else (1, part.weight) for part in rule._parts
+        )
+        self._rule_keys[id(rule)] = (part_keys, len(self._rule_keys))
         state.rules.append(rule)
 
     def update(self) -> None:
@@ -81,10 +97,11 @@ class StateMachineMatcher:
 
         have_match_for = set()
         websocket_mismatch = False
+        rule_keys = self._rule_keys
 
         def _match(
             state: State, parts: list[str], values: list[str]
-        ) -> tuple[Rule, list[str]] | None:
+        ) -> tuple[Rule, list[str], _MatchKey] | None:
             # This function is meant to be called recursively, and will attempt
             # to match the head part to the state's transitions.
             nonlocal have_match_for, websocket_mismatch
@@ -100,7 +117,8 @@ class StateMachineMatcher:
                     elif rule.websocket != websocket:
                         websocket_mismatch = True
                     else:
-                        return rule, values
+                        part_keys, order = rule_keys[id(rule)]
+                        return rule, values, ((*part_keys, _DIRECT_MATCH), order)
 
                 # Test if there is a match with this path with a
                 # trailing slash, if so raise an exception to report
@@ -110,10 +128,15 @@ class StateMachineMatcher:
                         if websocket == rule.websocket and (
                             rule.methods is None or method in rule.methods
                         ):
+                            part_keys, order = rule_keys[id(rule)]
+                            key: _MatchKey = (
+                                (*part_keys[:-1], _MISSING_SLASH),
+                                order,
+                            )
                             if rule.strict_slashes:
-                                raise SlashRequired()
+                                raise SlashRequired(key)
                             else:
-                                return rule, values
+                                return rule, values, key
                 return None
 
             part = parts[0]
@@ -123,8 +146,18 @@ class StateMachineMatcher:
                 if rv is not None:
                     return rv
             # No match via the static transitions, so try the dynamic
-            # ones.
+            # ones. Multiple transitions may share the same weight, so
+            # evaluate all transitions in the lowest-weight matching
+            # group and pick the highest-priority (and earliest added)
+            # rule.
+            best: tuple[Rule, list[str], _MatchKey] | None = None
+            best_weight: Weighting | None = None
+            slash_required: _MatchKey | None = None
+
             for test_part, new_state in state.dynamic:
+                if best_weight is not None and test_part.weight != best_weight:
+                    break
+
                 target = part
                 remaining = parts[1:]
                 # A final part indicates a transition that always
@@ -151,9 +184,24 @@ class StateMachineMatcher:
                         key=lambda item: int(item[0][11:]),
                     )
                     groups = [item[1] for item in converter_groups]
-                    rv = _match(new_state, remaining, values + groups)
-                    if rv is not None:
-                        return rv
+                    try:
+                        rv = _match(new_state, remaining, values + groups)
+                    except SlashRequired as exc:
+                        best_weight = test_part.weight
+                        if slash_required is None or exc.key < slash_required:
+                            slash_required = exc.key
+                    else:
+                        if rv is not None:
+                            best_weight = test_part.weight
+                            if best is None or rv[2] < best[2]:
+                                best = rv
+
+            if best is not None and (
+                slash_required is None or best[2] < slash_required
+            ):
+                return best
+            if slash_required is not None:
+                raise SlashRequired(slash_required)
 
             # If there is no match and the only part left is a
             # trailing slash ("") consider rules that aren't
@@ -168,7 +216,8 @@ class StateMachineMatcher:
                     elif rule.websocket != websocket:
                         websocket_mismatch = True
                     else:
-                        return rule, values
+                        part_keys, order = rule_keys[id(rule)]
+                        return rule, values, ((*part_keys, _EXTRA_SLASH), order)
 
             return None
 
@@ -189,7 +238,7 @@ class StateMachineMatcher:
             else:
                 raise RequestPath(f"{path}")
         elif rv is not None:
-            rule, values = rv
+            rule, values, _ = rv
 
             result = {}
             for name, value in zip(rule._converters.keys(), values, strict=True):

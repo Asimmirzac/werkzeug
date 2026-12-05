@@ -1917,3 +1917,96 @@ def test_bind_untrusted_host() -> None:
 
     with pytest.raises(SecurityError):
         r.Map().bind_to_request(req)
+
+
+def test_consistent_relative_priority_equal_weight_converters() -> None:
+    rule_1 = r.Rule("/<any(foo, bar):value>", endpoint="rule_1")
+    rule_2 = r.Rule("/<string:value>", endpoint="rule_2")
+
+    map_without = r.Map([rule_1, rule_2])
+    assert map_without.bind("example.org", "/").match("/foo") == (
+        "rule_1",
+        {"value": "foo"},
+    )
+
+    map_with = r.Map(
+        [
+            r.Rule("/<string:value>/no_match", endpoint="no_match"),
+            rule_1.empty(),
+            rule_2.empty(),
+        ]
+    )
+    assert map_with.bind("example.org", "/").match("/foo") == (
+        "rule_1",
+        {"value": "foo"},
+    )
+
+
+def test_equal_weight_prefix_prefers_more_specific_tail() -> None:
+    map_ = r.Map(
+        [
+            r.Rule("/<string:a>/<string:b>", endpoint="dyn_dyn"),
+            r.Rule("/<any(foo, bar):a>/static", endpoint="any_static"),
+            r.Rule("/<any(foo, bar):a>/<int:b>", endpoint="any_int"),
+        ]
+    )
+    adapter = map_.bind("example.org", "/")
+    assert adapter.match("/foo/static") == ("any_static", {"a": "foo"})
+    assert adapter.match("/foo/42") == ("any_int", {"a": "foo", "b": 42})
+    assert adapter.match("/foo/other") == ("dyn_dyn", {"a": "foo", "b": "other"})
+
+
+def test_equal_weight_multi_segment_registration_order() -> None:
+    map_ = r.Map(
+        [
+            r.Rule("/<string:a>/<string:b>/no_match", endpoint="no_match"),
+            r.Rule("/<any(foo):a>/<any(bar):b>", endpoint="rule_1"),
+            r.Rule("/<string:a>/<string:b>", endpoint="rule_2"),
+        ]
+    )
+    adapter = map_.bind("example.org", "/")
+    assert adapter.match("/foo/bar") == ("rule_1", {"a": "foo", "b": "bar"})
+
+
+def test_equal_weight_slash_handling() -> None:
+    # Exact match beats non-strict trailing slash fallback across equal-weight
+    # transitions, regardless of unrelated earlier rules.
+    map_ = r.Map(
+        [
+            r.Rule("/<string:value>/no_match", endpoint="no_match"),
+            r.Rule("/<any(foo):value>/", endpoint="with_slash", strict_slashes=False),
+            r.Rule("/<string:value>", endpoint="without_slash", strict_slashes=False),
+        ]
+    )
+    adapter = map_.bind("example.org", "/")
+    assert adapter.match("/foo") == ("without_slash", {"value": "foo"})
+    assert adapter.match("/foo/") == ("with_slash", {"value": "foo"})
+
+    # A direct match beats a strict_slashes redirect at equal priority, while a
+    # more specific static tail's strict_slashes redirect still wins over a
+    # dynamic tail.
+    map_strict = r.Map(
+        [
+            r.Rule("/<any(foo):value>/", endpoint="any_slash"),
+            r.Rule("/<string:value>", endpoint="string_direct"),
+            r.Rule("/<string:a>/<string:b>", endpoint="dyn_dyn"),
+            r.Rule("/<any(foo):a>/bar/", endpoint="any_bar_slash"),
+        ]
+    )
+    adapter_strict = map_strict.bind("example.org", "/")
+    assert adapter_strict.match("/foo") == ("string_direct", {"value": "foo"})
+    with pytest.raises(r.RequestRedirect) as exc_info:
+        adapter_strict.match("/foo/bar")
+    assert exc_info.value.new_url == "http://example.org/foo/bar/"
+
+
+def test_equal_weight_subdomain_priority() -> None:
+    map_ = r.Map(
+        [
+            r.Rule("/no_match", subdomain="<string:sub>", endpoint="sub_other"),
+            r.Rule("/", subdomain="<any(a, b):sub>", endpoint="sub_any"),
+            r.Rule("/", subdomain="<string:sub>", endpoint="sub_str"),
+        ]
+    )
+    adapter = map_.bind("example.org", subdomain="a")
+    assert adapter.match("/") == ("sub_any", {"sub": "a"})
